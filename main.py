@@ -1,219 +1,238 @@
 import argparse
-import asyncio
-import json
 import os
 import re
-import time
+import shutil
+import subprocess
 from datetime import datetime
 from pathlib import Path
 
 import exif
-import httpx
-from pydantic import BaseModel, Field, field_validator
-from tqdm.asyncio import tqdm
+from PIL import Image
+from tqdm import tqdm
 
 
-class Memory(BaseModel):
-    date: datetime = Field(alias="Date")
-    download_link: str = Field(alias="Download Link")
-    location: str = Field(default="", alias="Location")
-    latitude: float | None = None
-    longitude: float | None = None
-
-    @field_validator("date", mode="before")
-    @classmethod
-    def parse_date(cls, v):
-        if isinstance(v, str):
-            return datetime.strptime(v, "%Y-%m-%d %H:%M:%S UTC")
-        return v
-
-    def model_post_init(self, __context):
-        if self.location and not self.latitude:
-            if match := re.search(r"([-\d.]+),\s*([-\d.]+)", self.location):
-                self.latitude = float(match.group(1))
-                self.longitude = float(match.group(2))
-
-    @property
-    def filename(self) -> str:
-        return self.date.strftime("%Y-%m-%d_%H-%M-%S")
+def extract_date_from_filename(filename: str) -> datetime | None:
+    """Extract date from Snapchat export filename format: YYYY-MM-DD_UUID-main.ext"""
+    match = re.match(r"(\d{4}-\d{2}-\d{2})_", filename)
+    if match:
+        return datetime.strptime(match.group(1), "%Y-%m-%d")
+    return None
 
 
-class Stats(BaseModel):
-    downloaded: int = 0
-    skipped: int = 0
-    failed: int = 0
-    mb: float = 0
+def find_overlay(source_dir: Path, main_file: Path) -> Path | None:
+    """Find the matching overlay PNG for a main file (same UUID prefix)."""
+    # 2019-01-04_ea0e84c8-...-main.jpg -> 2019-01-04_ea0e84c8-...-overlay.png
+    base = main_file.name.replace("-main.", "-overlay.")
+    overlay_path = source_dir / Path(base).with_suffix(".png")
+    return overlay_path if overlay_path.exists() else None
 
 
-def load_memories(json_path: Path) -> list[Memory]:
-    with open(json_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    return [Memory(**item) for item in data["Saved Media"]]
+def merge_overlay_image(main_path: Path, overlay_path: Path, dest_path: Path) -> bool:
+    """Composite a transparent overlay PNG onto a main JPG image."""
+    try:
+        main = Image.open(main_path).convert("RGBA")
+        overlay = Image.open(overlay_path).convert("RGBA")
+        # Resize overlay to match main image dimensions
+        if overlay.size != main.size:
+            overlay = overlay.resize(main.size, Image.LANCZOS)
+        composite = Image.alpha_composite(main, overlay)
+        composite.convert("RGB").save(dest_path, "JPEG", quality=95)
+        return True
+    except Exception:
+        return False
 
 
-async def get_cdn_url(download_link: str) -> str:
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        response = await client.post(
-            download_link,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-        )
-        response.raise_for_status()
-        return response.text.strip()
+def merge_overlay_video(main_path: Path, overlay_path: Path, dest_path: Path,
+                        date: datetime) -> bool:
+    """Composite a transparent overlay PNG onto a video using ffmpeg."""
+    dt_str = date.strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", str(main_path),
+        "-i", str(overlay_path),
+        "-filter_complex",
+        "[1:v]scale=iw:ih:force_original_aspect_ratio=decrease,"
+        "scale=iw+(mod(iw\\,2)):ih+(mod(ih\\,2)),"  # ensure even dimensions
+        "format=rgba[ovr];"
+        "[0:v][ovr]overlay=0:0:format=auto",
+        "-metadata", f"creation_time={dt_str}",
+        "-c:a", "copy",
+        str(dest_path),
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, timeout=120)
+        return result.returncode == 0
+    except Exception:
+        return False
 
 
-def add_exif_data(image_path: Path, memory: Memory):
+def add_exif_data(image_path: Path, date: datetime) -> bool:
+    """Set EXIF date metadata on a JPEG image."""
     try:
         with open(image_path, "rb") as f:
             img = exif.Image(f)
 
-        dt_str = memory.date.strftime("%Y:%m:%d %H:%M:%S")
+        dt_str = date.strftime("%Y:%m:%d %H:%M:%S")
         img.datetime_original = dt_str
         img.datetime_digitized = dt_str
         img.datetime = dt_str
 
-        if memory.latitude is not None and memory.longitude is not None:
-            # Convert decimal degrees to degrees, minutes, seconds
-            def decimal_to_dms(decimal):
-                degrees = int(abs(decimal))
-                minutes_decimal = (abs(decimal) - degrees) * 60
-                minutes = int(minutes_decimal)
-                seconds = (minutes_decimal - minutes) * 60
-                return (degrees, minutes, seconds)
-            
-            lat_dms = decimal_to_dms(memory.latitude)
-            lon_dms = decimal_to_dms(memory.longitude)
-            
-            img.gps_latitude = lat_dms
-            img.gps_latitude_ref = "N" if memory.latitude >= 0 else "S"
-            img.gps_longitude = lon_dms
-            img.gps_longitude_ref = "E" if memory.longitude >= 0 else "W"
-
         with open(image_path, "wb") as f:
             f.write(img.get_file())
-    except:
-        pass
+        return True
+    except Exception:
+        return False
 
 
-async def download_memory(
-    memory: Memory, output_dir: Path, add_exif: bool, semaphore: asyncio.Semaphore
-) -> tuple[bool, int]:
-    async with semaphore:
-        try:
-            cdn_url = await get_cdn_url(memory.download_link)
-            ext = Path(cdn_url.split("?")[0]).suffix or ".jpg"
-            output_path = output_dir / f"{memory.filename}{ext}"
+def add_video_metadata(video_path: Path, date: datetime) -> bool:
+    """Set creation_time in MP4/MOV metadata using ffmpeg (stream copy, no re-encoding)."""
+    dt_str = date.strftime("%Y-%m-%dT%H:%M:%S.000000Z")
+    temp_path = video_path.with_name(video_path.stem + "_temp" + video_path.suffix)
 
-            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-                response = await client.get(cdn_url)
-                response.raise_for_status()
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", str(video_path),
+        "-metadata", f"creation_time={dt_str}",
+        "-c", "copy", str(temp_path),
+    ]
 
-                output_path.write_bytes(response.content)
-
-                timestamp = memory.date.timestamp()
-                os.utime(output_path, (timestamp, timestamp))
-
-                if add_exif and ext == ".jpg":
-                    add_exif_data(output_path, memory)
-
-                return True, len(response.content)
-        except Exception as e:
-            print(f"\nError: {e}")
-            return False, 0
+    try:
+        result = subprocess.run(cmd, capture_output=True, timeout=60)
+        if result.returncode == 0:
+            temp_path.replace(video_path)
+            return True
+        else:
+            temp_path.unlink(missing_ok=True)
+            return False
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        return False
 
 
-async def download_all(
-    memories: list[Memory],
-    output_dir: Path,
-    max_concurrent: int,
-    add_exif: bool,
-    skip_existing: bool,
-):
+def process_files(source_dir: Path, output_dir: Path, merge: bool):
+    """Copy media files to output directory, optionally merge overlays, and add date metadata."""
+    ffmpeg_available = shutil.which("ffmpeg") is not None
+    if not ffmpeg_available:
+        print("Warning: ffmpeg not found — video dates will not be embedded.")
+        print("Install it with: brew install ffmpeg\n")
+
     output_dir.mkdir(parents=True, exist_ok=True)
-    semaphore = asyncio.Semaphore(max_concurrent)
-    stats = Stats()
-    start_time = time.time()
 
-    to_download = []
-    for memory in memories:
-        jpg_path = output_dir / f"{memory.filename}.jpg"
-        mp4_path = output_dir / f"{memory.filename}.mp4"
-        if skip_existing and (jpg_path.exists() or mp4_path.exists()):
-            stats.skipped += 1
+    # Collect main media files (skip overlays, HTML, non-media)
+    media_files = []
+    overlay_count = 0
+    for f in sorted(source_dir.iterdir()):
+        if not f.is_file():
+            continue
+        if "-overlay." in f.name:
+            overlay_count += 1
+            continue
+        if f.suffix.lower() in (".html",):
+            continue
+        if f.suffix.lower() in (".jpg", ".jpeg", ".mp4", ".mov"):
+            media_files.append(f)
+
+    print(f"Found {len(media_files)} media files to process")
+    if merge:
+        print(f"Merge mode ON — {overlay_count} overlays will be composited onto matching files")
+    else:
+        print(f"Skipping {overlay_count} overlay files (use --merge to composite them)")
+    print(f"Output directory: {output_dir.resolve()}\n")
+
+    stats = {"exif": 0, "video": 0, "mtime": 0, "merged_img": 0, "merged_vid": 0, "failed": 0}
+
+    for src_path in tqdm(media_files, desc="Processing", unit="file"):
+        date = extract_date_from_filename(src_path.name)
+        if date is None:
+            stats["failed"] += 1
+            continue
+
+        dest_path = output_dir / src_path.name
+        ext = src_path.suffix.lower()
+        overlay = find_overlay(source_dir, src_path) if merge else None
+
+        if overlay and ext in (".jpg", ".jpeg"):
+            # Merge overlay onto image, save merged result
+            if merge_overlay_image(src_path, overlay, dest_path):
+                stats["merged_img"] += 1
+            else:
+                # Fallback: copy without merge
+                shutil.copy2(src_path, dest_path)
+        elif overlay and ext in (".mp4", ".mov") and ffmpeg_available:
+            # Merge overlay onto video (ffmpeg also sets creation_time)
+            if merge_overlay_video(src_path, overlay, dest_path, date):
+                stats["merged_vid"] += 1
+            else:
+                # Fallback: copy without merge
+                shutil.copy2(src_path, dest_path)
         else:
-            to_download.append(memory)
+            # No overlay or merge disabled — just copy
+            shutil.copy2(src_path, dest_path)
 
-    if not to_download:
-        print("All files already downloaded!")
-        return
+        # Set file modification time
+        timestamp = date.timestamp()
+        os.utime(dest_path, (timestamp, timestamp))
+        stats["mtime"] += 1
 
-    progress_bar = tqdm(
-        total=len(to_download),
-        desc="Downloading",
-        unit="file",
-        disable=False,
-    )
+        # Set embedded metadata
+        if ext in (".jpg", ".jpeg"):
+            if add_exif_data(dest_path, date):
+                stats["exif"] += 1
+            else:
+                stats["failed"] += 1
+        elif ext in (".mp4", ".mov") and ffmpeg_available:
+            # merge_overlay_video already sets creation_time, so skip if merged
+            if overlay and dest_path.exists() and dest_path.stat().st_size > 0:
+                stats["video"] += 1
+            elif add_video_metadata(dest_path, date):
+                stats["video"] += 1
+            else:
+                stats["failed"] += 1
 
-    async def process_and_update(memory):
-        success, bytes_downloaded = await download_memory(
-            memory, output_dir, add_exif, semaphore
-        )
-        if success:
-            stats.downloaded += 1
-        else:
-            stats.failed += 1
-        stats.mb += bytes_downloaded / 1024 / 1024
-
-        elapsed = time.time() - start_time
-        mb_per_sec = (stats.mb) / elapsed if elapsed > 0 else 0
-        progress_bar.set_postfix({"MB/s": f"{mb_per_sec:.2f}"}, refresh=False)
-        progress_bar.update(1)
-
-    await asyncio.gather(*[process_and_update(m) for m in to_download])
-
-    progress_bar.close()
-    elapsed = time.time() - start_time
-    mb_total = stats.mb
-    mb_per_sec = mb_total / elapsed if elapsed > 0 else 0
-    print(
-        f"\n{'='*50}\nDownloaded: {stats.downloaded} ({mb_total:.1f} MB @ {mb_per_sec:.2f} MB/s) | Skipped: {stats.skipped} | Failed: {stats.failed}\n{'='*50}"
-    )
+    print(f"\n{'='*50}")
+    print(f"Images — EXIF date set: {stats['exif']}")
+    print(f"Videos — creation_time set: {stats['video']}")
+    print(f"File modification dates set: {stats['mtime']}")
+    if merge:
+        print(f"Overlays merged (images): {stats['merged_img']}")
+        print(f"Overlays merged (videos): {stats['merged_vid']}")
+    if stats["failed"]:
+        print(f"Failed: {stats['failed']}")
+    print(f"{'='*50}")
+    print(f"\nProcessed files are in: {output_dir.resolve()}")
 
 
-async def main():
+def main():
     parser = argparse.ArgumentParser(
-        description="Download Snapchat memories from data export"
+        description="Add date metadata to exported Snapchat memories so iOS Photos shows correct dates"
     )
     parser.add_argument(
-        "json_file",
+        "directory",
         nargs="?",
-        default="json/memories_history.json",
-        help="Path to memories_history.json",
+        default="./downloads",
+        help="Directory containing exported Snapchat memories (default: ./downloads)",
     )
     parser.add_argument(
-        "-o", "--output", default="./downloads", help="Output directory"
+        "-o", "--output",
+        default="./processed",
+        help="Output directory for processed files (default: ./processed)",
     )
     parser.add_argument(
-        "-c", "--concurrent", type=int, default=40, help="Max concurrent downloads"
-    )
-    parser.add_argument("--no-exif", action="store_true", help="Disable EXIF metadata")
-    parser.add_argument(
-        "--no-skip-existing", action="store_true", help="Re-download existing files"
+        "--merge",
+        action="store_true",
+        help="Composite overlay PNGs (stickers/filters) onto matching photos and videos",
     )
     args = parser.parse_args()
 
-    json_path = Path(args.json_file)
+    source_dir = Path(args.directory)
     output_dir = Path(args.output)
 
-    memories = load_memories(json_path)
+    if not source_dir.is_dir():
+        print(f"Error: Directory not found: {source_dir}")
+        return
 
-    await download_all(
-        memories,
-        output_dir,
-        args.concurrent,
-        not args.no_exif,
-        not args.no_skip_existing,
-    )
+    process_files(source_dir, output_dir, args.merge)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

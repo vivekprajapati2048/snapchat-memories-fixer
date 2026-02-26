@@ -1,3 +1,20 @@
-.vscode
-downloads
-json
+# Data directories
+downloads/
+processed/
+overlays/
+Snapchat data*/
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+*.egg-info/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Lockfiles
+uv.lock
